@@ -1,0 +1,1314 @@
+# Create project structure and files for the Coding Journal Suite
+import os, json, textwrap, sys, zipfile, io, base64
+
+proj_dir = "/mnt/data/coding_journal_suite"
+os.makedirs(proj_dir, exist_ok=True)
+os.makedirs(f"{proj_dir}/templates", exist_ok=True)
+os.makedirs(f"{proj_dir}/static", exist_ok=True)
+
+# ---------------- journal_core.py ----------------
+journal_core = r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+journal_core.py
+Inti logika Coding Journal: database SQLite + (opsional) enkripsi simetris.
+Dipakai oleh CLI, Flask web app, dan TUI.
+"""
+from __future__ import annotations
+import sqlite3
+from pathlib import Path
+from datetime import datetime, date
+from typing import Optional, List, Dict, Any, Iterable, Tuple
+import json, os, base64, secrets, textwrap
+
+# Enkripsi (opsional) - gunakan cryptography (pip install cryptography)
+try:
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.fernet import Fernet, InvalidToken
+except Exception:
+    PBKDF2HMAC = None  # type: ignore
+    hashes = None  # type: ignore
+    Fernet = None  # type: ignore
+    InvalidToken = Exception  # type: ignore
+
+DEFAULT_DB = str(Path.cwd() / "journal.db")
+
+ENC_COLUMNS = ("summary", "notes", "blockers", "breakthroughs")
+
+def iso_today() -> str:
+    return date.today().isoformat()
+
+def now_iso() -> str:
+    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+def normalize_tags(tags: Optional[str]) -> Optional[str]:
+    if not tags:
+        return None
+    parts = [t.strip().replace(" ", "-") for t in tags.split(",") if t.strip()]
+    uniq = sorted(set(parts), key=lambda x: parts.index(x))
+    return ",".join(uniq) if uniq else None
+
+class EncryptionUnavailable(Exception):
+    pass
+
+class BadPassphrase(Exception):
+    pass
+
+class EncryptionManager:
+    """
+    Mengelola kunci dan status enkripsi di database.
+    - Menyimpan salt, iterasi KDF, dan token verifikasi (key_check) pada tabel meta.
+    - Menderivasi kunci dari passphrase menggunakan PBKDF2-HMAC-SHA256.
+    - Menghasilkan objek Fernet untuk enkripsi/dekripsi.
+    """
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self._fernet: Optional[Fernet] = None
+
+    # ---------- meta helpers ----------
+    def _meta_get(self, key: str) -> Optional[str]:
+        cur = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,))
+        r = cur.fetchone()
+        return r[0] if r else None
+
+    def _meta_set(self, key: str, value: str) -> None:
+        self.conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.conn.commit()
+
+    # ---------- public api ----------
+    def is_enabled(self) -> bool:
+        v = self._meta_get("encryption_enabled")
+        return v == "1"
+
+    def ensure_supported(self) -> None:
+        if PBKDF2HMAC is None or Fernet is None:
+            raise EncryptionUnavailable("Paket 'cryptography' tidak terpasang. Jalankan: pip install cryptography")
+
+    def _derive_key(self, passphrase: str) -> bytes:
+        self.ensure_supported()
+        salt_b64 = self._meta_get("salt")
+        iters_str = self._meta_get("kdf_iters") or "200000"
+        if not salt_b64:
+            raise BadPassphrase("Belum ada konfigurasi enkripsi. Jalankan enable_encryption() lebih dulu.")
+        salt = base64.urlsafe_b64decode(salt_b64.encode("utf-8"))
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=int(iters_str))
+        key = kdf.derive(passphrase.encode("utf-8"))
+        return base64.urlsafe_b64encode(key)  # Fernet style key
+
+    def make_fernet(self, passphrase: str) -> Fernet:
+        key = self._derive_key(passphrase)
+        f = Fernet(key)
+        # verifikasi dengan key_check
+        token = self._meta_get("key_check")
+        if token:
+            try:
+                data = f.decrypt(token.encode("utf-8"))
+                if data != b"ok":
+                    raise BadPassphrase("Passphrase salah (verifier mismatch).")
+            except InvalidToken:
+                raise BadPassphrase("Passphrase salah (invalid token).")
+        self._fernet = f
+        return f
+
+    def enable_encryption(self, passphrase: str, kdf_iters: int = 200_000) -> None:
+        """Aktifkan enkripsi di DB. Entri plaintext yang ada akan dienkripsi."""
+        self.ensure_supported()
+        # set meta
+        salt = secrets.token_bytes(16)
+        self._meta_set("salt", base64.urlsafe_b64encode(salt).decode("utf-8"))
+        self._meta_set("kdf_iters", str(kdf_iters))
+        # derive key & set key_check
+        f = self.make_fernet(passphrase)
+        token = f.encrypt(b"ok").decode("utf-8")
+        self._meta_set("key_check", token)
+        self._meta_set("encryption_enabled", "1")
+        # encrypt existing plaintext
+        cur = self.conn.execute("SELECT * FROM entries WHERE IFNULL(is_encrypted,0)=0 AND (summary IS NOT NULL OR notes IS NOT NULL OR blockers IS NOT NULL OR breakthroughs IS NOT NULL)")
+        rows = cur.fetchall()
+        for r in rows:
+            payload = {col: r[col] for col in ENC_COLUMNS}
+            ct = f.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            self.conn.execute("UPDATE entries SET enc=?, is_encrypted=1, summary=NULL, notes=NULL, blockers=NULL, breakthroughs=NULL WHERE id=?",
+                              (ct, r["id"]))
+        self.conn.commit()
+
+    def rekey(self, old_pass: str, new_pass: str) -> None:
+        """Ganti passphrase dengan mendekripsi seluruh entri lalu mengenkripsi ulang."""
+        f_old = self.make_fernet(old_pass)
+        # buat meta baru
+        salt = secrets.token_bytes(16)
+        iters = int(self._meta_get("kdf_iters") or "200000")
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iters)
+        new_key = base64.urlsafe_b64encode(kdf.derive(new_pass.encode("utf-8")))
+        f_new = Fernet(new_key)
+        # update meta
+        self._meta_set("salt", base64.urlsafe_b64encode(salt).decode("utf-8"))
+        self._meta_set("key_check", f_new.encrypt(b"ok").decode("utf-8"))
+        # re-encrypt rows
+        cur = self.conn.execute("SELECT id, enc FROM entries WHERE IFNULL(is_encrypted,0)=1 AND enc IS NOT NULL")
+        for rid, enc in cur.fetchall():
+            try:
+                pt = f_old.decrypt(enc).decode("utf-8")
+            except InvalidToken:
+                raise BadPassphrase("Passphrase lama salah saat rekey.")
+            new_ct = f_new.encrypt(pt.encode("utf-8"))
+            self.conn.execute("UPDATE entries SET enc=? WHERE id=?", (new_ct, rid))
+        self.conn.commit()
+
+class JournalDB:
+    def __init__(self, path: str = DEFAULT_DB):
+        self.path = path
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _ensure_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute("""
+            CREATE TABLE IF NOT EXISTS entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                date TEXT NOT NULL,
+                title TEXT NOT NULL,
+                project TEXT,
+                language TEXT,
+                time_spent INTEGER DEFAULT 0,
+                mood INTEGER,
+                productivity INTEGER,
+                tags TEXT,
+                summary TEXT,
+                notes TEXT,
+                blockers TEXT,
+                breakthroughs TEXT,
+                is_encrypted INTEGER DEFAULT 0,
+                enc BLOB
+            );
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(date);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_project ON entries(project);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_tags ON entries(tags);")
+            conn.execute("""
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            """)
+
+    # ----------- Encryption helpers -----------
+    def encryption_manager(self, conn: Optional[sqlite3.Connection] = None) -> EncryptionManager:
+        return EncryptionManager(conn or self._connect())
+
+    # ----------- CRUD -----------
+    def add_entry(self, data: Dict[str, Any], passphrase: Optional[str] = None) -> int:
+        now = now_iso()
+        values = {
+            "created_at": now,
+            "updated_at": now,
+            "date": data.get("date") or iso_today(),
+            "title": data.get("title") or "(tanpa judul)",
+            "project": data.get("project"),
+            "language": data.get("language"),
+            "time_spent": int(data.get("time_spent") or 0),
+            "mood": data.get("mood"),
+            "productivity": data.get("productivity"),
+            "tags": normalize_tags(data.get("tags")),
+            "summary": data.get("summary"),
+            "notes": data.get("notes"),
+            "blockers": data.get("blockers"),
+            "breakthroughs": data.get("breakthroughs"),
+            "is_encrypted": 0,
+            "enc": None,
+        }
+        with self._connect() as conn:
+            em = self.encryption_manager(conn)
+            if em.is_enabled():
+                if not passphrase:
+                    raise BadPassphrase("DB terenkripsi: passphrase dibutuhkan.")
+                f = em.make_fernet(passphrase)
+                payload = {k: values[k] for k in ENC_COLUMNS}
+                ct = f.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                values["enc"] = ct
+                for k in ENC_COLUMNS:
+                    values[k] = None
+                values["is_encrypted"] = 1
+            keys = ",".join(values.keys())
+            qmarks = ",".join(["?"] * len(values))
+            cur = conn.execute(f"INSERT INTO entries ({keys}) VALUES ({qmarks})", tuple(values.values()))
+            return int(cur.lastrowid)
+
+    def list_entries(self, *, limit: int = 20, project: Optional[str]=None, tag: Optional[str]=None,
+                     date_from: Optional[str]=None, date_to: Optional[str]=None) -> List[sqlite3.Row]:
+        q = "SELECT id, date, project, title, time_spent, tags, is_encrypted FROM entries WHERE 1=1"
+        args: List[Any] = []
+        if project:
+            q += " AND project = ?"; args.append(project)
+        if tag:
+            q += " AND (','||IFNULL(tags,'')||',' LIKE ?)"; args.append(f"%,{tag},%")
+        if date_from:
+            q += " AND date >= ?"; args.append(date_from)
+        if date_to:
+            q += " AND date <= ?"; args.append(date_to)
+        q += " ORDER BY date DESC, id DESC LIMIT ?"; args.append(limit)
+        with self._connect() as conn:
+            return list(conn.execute(q, args))
+
+    def get_entry(self, entry_id: int, passphrase: Optional[str]=None) -> Optional[sqlite3.Row]:
+        with self._connect() as conn:
+            r = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+            if not r:
+                return None
+            if r["is_encrypted"] and r["enc"] is not None:
+                if not passphrase:
+                    return r  # caller akan melihat kolom terenkripsi
+                em = self.encryption_manager(conn)
+                f = em.make_fernet(passphrase)
+                try:
+                    pt = f.decrypt(r["enc"]).decode("utf-8")
+                    payload = json.loads(pt)
+                except InvalidToken:
+                    raise BadPassphrase("Passphrase salah saat membuka entri.")
+                # buat row-like dict
+                d = dict(r)
+                for k in ENC_COLUMNS:
+                    d[k] = payload.get(k)
+                # return sebagai sqlite3.Row-like: gunakan Row factory dari dict
+                return _dict_to_row(d)
+            return r
+
+    def search_entries(self, *, text: Optional[str]=None, project: Optional[str]=None,
+                       tag: Optional[str]=None, date_from: Optional[str]=None,
+                       date_to: Optional[str]=None, limit: int = 100) -> List[sqlite3.Row]:
+        q = "SELECT id, date, project, title, time_spent, tags, is_encrypted FROM entries WHERE 1=1"
+        args: List[Any] = []
+        if text:
+            like = f"%{text}%"
+            # Catatan: pencarian pada kolom terenkripsi tidak bisa full-text
+            q += " AND (title LIKE ? OR summary LIKE ? OR notes LIKE ? OR blockers LIKE ? OR breakthroughs LIKE ?)"
+            args.extend([like, like, like, like, like])
+        if project:
+            q += " AND project = ?"; args.append(project)
+        if tag:
+            q += " AND (','||IFNULL(tags,'')||',' LIKE ?)"; args.append(f"%,{tag},%")
+        if date_from:
+            q += " AND date >= ?"; args.append(date_from)
+        if date_to:
+            q += " AND date <= ?"; args.append(date_to)
+        q += " ORDER BY date DESC, id DESC LIMIT ?"; args.append(limit)
+        with self._connect() as conn:
+            return list(conn.execute(q, args))
+
+    def update_entry(self, entry_id: int, updates: Dict[str, Any], passphrase: Optional[str]=None) -> None:
+        # Normalisasi
+        if "tags" in updates:
+            updates["tags"] = normalize_tags(updates["tags"])
+        updates["updated_at"] = now_iso()
+        with self._connect() as conn:
+            # ambil dulu status enkripsi
+            row = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+            if not row:
+                return
+            em = self.encryption_manager(conn)
+            is_enc = bool(row["is_encrypted"])
+            if em.is_enabled():
+                # gabungkan payload terenkripsi + updates
+                payload: Dict[str, Any] = {}
+                if is_enc and row["enc"]:
+                    if not passphrase:
+                        raise BadPassphrase("Passphrase diperlukan untuk memperbarui entri terenkripsi.")
+                    f = em.make_fernet(passphrase)
+                    try:
+                        pt = f.decrypt(row["enc"]).decode("utf-8")
+                        payload = json.loads(pt)
+                    except InvalidToken:
+                        raise BadPassphrase("Passphrase salah saat update entri.")
+                else:
+                    # jika sebelumnya plaintext tapi enkripsi diaktifkan, pindahkan ke enc
+                    payload = {k: row[k] for k in ENC_COLUMNS}
+                # apply updates ke payload/text
+                for k in ENC_COLUMNS:
+                    if k in updates:
+                        payload[k] = updates.pop(k)
+                # encrypt
+                f = em.make_fernet(passphrase or "")
+                ct = f.encrypt(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                updates["enc"] = ct
+                updates["is_encrypted"] = 1
+                for k in ENC_COLUMNS:
+                    updates[k] = None
+            # build sql
+            sets, args = [], []
+            for k,v in updates.items():
+                sets.append(f"{k}=?"); args.append(v)
+            args.append(entry_id)
+            conn.execute(f"UPDATE entries SET {', '.join(sets)} WHERE id=?", args)
+            conn.commit()
+
+    # ----------- Export & Stats -----------
+    def iter_entries_full(self, *, project: Optional[str]=None, tag: Optional[str]=None,
+                          date_from: Optional[str]=None, date_to: Optional[str]=None,
+                          passphrase: Optional[str]=None) -> Iterable[sqlite3.Row]:
+        q = "SELECT * FROM entries WHERE 1=1"
+        args: List[Any] = []
+        if project:
+            q += " AND project = ?"; args.append(project)
+        if tag:
+            q += " AND (','||IFNULL(tags,'')||',' LIKE ?)"; args.append(f"%,{tag},%")
+        if date_from:
+            q += " AND date >= ?"; args.append(date_from)
+        if date_to:
+            q += " AND date <= ?"; args.append(date_to)
+        q += " ORDER BY date ASC, id ASC"
+        with self._connect() as conn:
+            em = self.encryption_manager(conn)
+            f: Optional[Fernet] = None
+            if em.is_enabled():
+                if passphrase:
+                    f = em.make_fernet(passphrase)
+            cur = conn.execute(q, args)
+            for r in cur.fetchall():
+                if r["is_encrypted"] and r["enc"] is not None and f is not None:
+                    try:
+                        pt = f.decrypt(r["enc"]).decode("utf-8")
+                        payload = json.loads(pt)
+                        d = dict(r)
+                        for k in ENC_COLUMNS:
+                            d[k] = payload.get(k)
+                        yield _dict_to_row(d)
+                    except InvalidToken:
+                        yield r  # skip decrypt on error
+                else:
+                    yield r
+
+    def export_markdown(self, rows: Iterable[sqlite3.Row]) -> str:
+        parts: List[str] = ["# Coding Journal\n"]
+        cur_date: Optional[str] = None
+        for r in rows:
+            if r["date"] != cur_date:
+                cur_date = r["date"]
+                parts.append(f"\n---\n\n## {cur_date}\n")
+            parts.append(f"### {r['title']} (ID {r['id']})")
+            meta = []
+            if r["project"]:
+                meta.append(f"Proyek: **{r['project']}**")
+            if r["language"]:
+                meta.append(f"Bahasa: **{r['language']}**")
+            meta.append(f"Menit: **{r['time_spent'] or 0}**")
+            if r["tags"]:
+                meta.append(f"Tag: `{r['tags']}`")
+            if r["is_encrypted"]:
+                meta.append("🔒 terenkripsi")
+            parts.append("- " + " | ".join(meta))
+            for field, title in (("summary","Ringkasan"),("notes","Catatan Teknis"),("blockers","Kendala"),("breakthroughs","Insight")):
+                val = r[field]
+                if val:
+                    parts.append(f"\n{title}:\n")
+                    parts.append(textwrap.indent(str(val).strip(), "> " if field=="summary" else "    "))
+            parts.append("")
+        return "\n".join(parts).strip() + "\n"
+
+    def export_json(self, rows: Iterable[sqlite3.Row]) -> str:
+        return json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=2)
+
+    def stats(self, limit: int = 8, period: str = "week") -> Dict[str, Any]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+            total_minutes = conn.execute("SELECT COALESCE(SUM(time_spent),0) FROM entries").fetchone()[0]
+            avg_mood = conn.execute("SELECT ROUND(AVG(mood),2) FROM entries WHERE mood IS NOT NULL").fetchone()[0]
+            avg_prod = conn.execute("SELECT ROUND(AVG(productivity),2) FROM entries WHERE productivity IS NOT NULL").fetchone()[0]
+            buckets: List[Dict[str, Any]] = []
+            if period in ("day","week","month"):
+                fmt = {"day":"%Y-%m-%d","week":"%Y-W%W","month":"%Y-%m"}[period]
+                q = f"""
+                SELECT strftime('{fmt}', date) AS bucket,
+                       COUNT(*) AS entries,
+                       COALESCE(SUM(time_spent),0) AS minutes,
+                       ROUND(AVG(mood),2) AS avg_mood,
+                       ROUND(AVG(productivity),2) AS avg_prod
+                FROM entries
+                GROUP BY bucket
+                ORDER BY bucket DESC
+                LIMIT ?;
+                """
+                c = conn.execute(q, (limit,)).fetchall()
+                buckets = [dict(r) for r in c]
+            top_lang = conn.execute("""
+                SELECT language AS lang, COUNT(*) AS count, COALESCE(SUM(time_spent),0) AS minutes
+                FROM entries WHERE IFNULL(language,'')!=''
+                GROUP BY language ORDER BY count DESC, minutes DESC LIMIT 5;
+            """).fetchall()
+            top_proj = conn.execute("""
+                SELECT project AS proj, COUNT(*) AS count, COALESCE(SUM(time_spent),0) AS minutes
+                FROM entries WHERE IFNULL(project,'')!=''
+                GROUP BY project ORDER BY count DESC, minutes DESC LIMIT 5;
+            """).fetchall()
+            return {
+                "total_entries": total,
+                "total_minutes": total_minutes,
+                "avg_mood": avg_mood,
+                "avg_productivity": avg_prod,
+                "buckets": buckets,
+                "top_languages": [dict(r) for r in top_lang],
+                "top_projects": [dict(r) for r in top_proj],
+            }
+
+def _dict_to_row(d: Dict[str, Any]) -> sqlite3.Row:
+    """Membuat Row-like dari dict untuk konsistensi API."""
+    # buat connection temporary in-memory untuk memanfaatkan row factory
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    # buat satu row dengan select
+    keys = list(d.keys())
+    placeholders = ",".join(["?"]*len(keys))
+    conn.execute(f"CREATE TABLE t ({', '.join([k+' TEXT' for k in keys])});")
+    conn.execute(f"INSERT INTO t ({', '.join(keys)}) VALUES ({placeholders})", tuple(str(d[k]) if d[k] is not None else None for k in keys))
+    r = conn.execute("SELECT * FROM t").fetchone()
+    conn.close()
+    return r
+'''
+
+# ---------------- cli.py ----------------
+cli_py = r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+CLI Coding Journal (versi enkripsi-opsional), berbagi inti dengan journal_core.py
+"""
+import argparse, getpass, textwrap
+from pathlib import Path
+from journal_core import JournalDB, iso_today
+import sys
+
+def parse_date(s: str) -> str:
+    from datetime import datetime, date
+    if not s or s.lower() == "today":
+        return date.today().isoformat()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        print("Format tanggal harus YYYY-MM-DD")
+        sys.exit(1)
+
+def open_in_editor(initial_text: str = "") -> str:
+    import os, tempfile, subprocess
+    editor = os.environ.get("EDITOR")
+    candidates = [editor] if editor else []
+    if os.name == "nt":
+        candidates.append("notepad")
+    else:
+        candidates.extend(["nano","vi","vim"])
+    with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".md") as tf:
+        path = tf.name
+        tf.write(initial_text or "")
+        tf.flush()
+    try:
+        for ed in candidates:
+            if not ed: continue
+            try:
+                subprocess.run([ed, path], check=True)
+                break
+            except Exception:
+                continue
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    finally:
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+
+def cmd_init(args):
+    db = JournalDB(args.db)
+    print(f"Database siap: {args.db}")
+
+def cmd_enable_enc(args):
+    db = JournalDB(args.db)
+    passphrase = args.passphrase or getpass.getpass("Buat passphrase enkripsi: ")
+    if not passphrase:
+        print("Passphrase kosong tidak diperbolehkan."); return
+    with db._connect() as conn:
+        db.encryption_manager(conn).enable_encryption(passphrase, kdf_iters=args.kdf_iters)
+    print("Enkripsi diaktifkan dan entri lama (jika ada) telah dienkripsi. Simpan passphrase Anda!")
+
+def cmd_rekey(args):
+    db = JournalDB(args.db)
+    oldp = getpass.getpass("Passphrase lama: ")
+    newp = getpass.getpass("Passphrase baru: ")
+    with db._connect() as conn:
+        db.encryption_manager(conn).rekey(oldp, newp)
+    print("Passphrase berhasil diganti.")
+
+def cmd_add(args):
+    db = JournalDB(args.db)
+    if args.editor:
+        template = f"""# {args.title or 'Log ' + (args.date or iso_today())}
+
+## Ringkasan
+(Tulis ringkasan singkat 2–5 kalimat)
+
+## Catatan Teknis
+- 
+
+## Kendala
+- 
+
+## Insight
+- 
+"""
+        text = open_in_editor(template)
+        # ekstrak bagian
+        def section(name, content):
+            start = content.find(f"## {name}")
+            if start == -1: return ""
+            after = content[start + len(f"## {name}"):]
+            end = after.find("\n## ")
+            return (after[:end] if end != -1 else after).strip()
+        first_line = text.splitlines()[0] if text.strip() else ""
+        if first_line.startswith("# ") and not args.title:
+            args.title = first_line[2:].strip()
+        args.summary = args.summary or section("Ringkasan", text)
+        args.notes = args.notes or section("Catatan Teknis", text)
+        args.blockers = args.blockers or section("Kendala", text)
+        args.breakthroughs = args.breakthroughs or section("Insight", text)
+
+    payload = {
+        "date": parse_date(args.date) if args.date else iso_today(),
+        "title": args.title or f"Log {iso_today()}",
+        "project": args.project,
+        "language": args.language,
+        "time_spent": int(args.time or 0),
+        "mood": int(args.mood) if args.mood is not None else None,
+        "productivity": int(args.productivity) if args.productivity is not None else None,
+        "tags": args.tags,
+        "summary": args.summary,
+        "notes": args.notes,
+        "blockers": args.blockers,
+        "breakthroughs": args.breakthroughs,
+    }
+    passphrase = None
+    # jika DB terenkripsi, minta passphrase
+    with db._connect() as conn:
+        if db.encryption_manager(conn).is_enabled():
+            passphrase = getpass.getpass("Passphrase enkripsi: ")
+    entry_id = db.add_entry(payload, passphrase=passphrase)
+    print(f"Entri tersimpan dengan ID {entry_id}")
+
+def cmd_list(args):
+    db = JournalDB(args.db)
+    rows = db.list_entries(limit=args.limit, project=args.project, tag=args.tag,
+                           date_from=args.date_from, date_to=args.date_to)
+    if not rows:
+        print("Tidak ada entri."); return
+    cols = ["ID","Tanggal","Proyek","Judul","Menit","Tag","Enc"]
+    widths = [4,10,16,40,5,22,4]
+    print(f"{cols[0]:<{widths[0]}} {cols[1]:<{widths[1]}} {cols[2]:<{widths[2]}} {cols[3]:<{widths[3]}} {cols[4]:>{widths[4]}} {cols[5]:<{widths[5]}} {cols[6]:<{widths[6]}}")
+    print("-"*(sum(widths)+6))
+    def trunc(s, n): s = "" if s is None else str(s); return s if len(s)<=n else s[:n-1]+"…"
+    for r in rows:
+        print(f"{r['id']:<{widths[0]}} {r['date']:<{widths[1]}} {trunc(r['project'],widths[2]):<{widths[2]}} {trunc(r['title'],widths[3]):<{widths[3]}} {r['time_spent']:>{widths[4]}} {trunc(r['tags'],widths[5]):<{widths[5]}} {('🔒' if r['is_encrypted'] else ''):<{widths[6]}}")
+
+def cmd_view(args):
+    db = JournalDB(args.db)
+    passphrase = None
+    with db._connect() as conn:
+        if db.encryption_manager(conn).is_enabled():
+            passphrase = getpass.getpass("Passphrase (kosongkan jika hanya metadata): ")
+    row = db.get_entry(args.id, passphrase=passphrase)
+    if not row:
+        print("ID tidak ditemukan."); return
+    print(f"# {row['title']} (ID {row['id']})")
+    print(f"Tanggal      : {row['date']}")
+    print(f"Proyek       : {row['project'] or '-'}")
+    print(f"Bahasa       : {row['language'] or '-'}")
+    print(f"Menit        : {row['time_spent'] or 0}")
+    print(f"Mood         : {row['mood'] or '-'}  | Produktivitas: {row['productivity'] or '-'}")
+    print(f"Tag          : {row['tags'] or '-'}")
+    print(f"Enkripsi     : {'YA' if row['is_encrypted'] else 'TIDAK'}")
+    print("")
+    for k, title in (("summary","Ringkasan"),("notes","Catatan Teknis"),("blockers","Kendala"),("breakthroughs","Insight")):
+        if row[k]:
+            print(f"## {title}\n{row[k]}\n")
+
+def cmd_search(args):
+    db = JournalDB(args.db)
+    rows = db.search_entries(text=args.text, project=args.project, tag=args.tag,
+                             date_from=args.date_from, date_to=args.date_to, limit=args.limit)
+    if not rows:
+        print("Tidak ada hasil."); return
+    for r in rows:
+        print(f"{r['id']:>4} {r['date']}  {r['project'] or '-':<18} {r['title'][:50]:<50}  {'🔒' if r['is_encrypted'] else ''}")
+
+def cmd_export(args):
+    db = JournalDB(args.db)
+    passphrase = None
+    with db._connect() as conn:
+        if db.encryption_manager(conn).is_enabled():
+            passphrase = getpass.getpass("Passphrase untuk dekripsi saat ekspor (ENTER=lewati dekripsi): ")
+            if passphrase.strip() == "":
+                passphrase = None
+    rows = db.iter_entries_full(project=args.project, tag=args.tag,
+                                date_from=args.date_from, date_to=args.date_to,
+                                passphrase=passphrase)
+    out = db.export_markdown(rows) if args.format == "md" else db.export_json(rows)
+    if args.out:
+        Path(args.out).write_text(out, encoding="utf-8")
+        print(f"Tersimpan ke {args.out}")
+    else:
+        print(out)
+
+def cmd_stats(args):
+    db = JournalDB(args.db)
+    s = db.stats(limit=args.limit, period=args.period)
+    print(f"Total entri : {s['total_entries']}")
+    print(f"Total menit : {s['total_minutes']}")
+    print(f"Rata2 mood  : {s['avg_mood'] or '-'}")
+    print(f"Rata2 prod  : {s['avg_productivity'] or '-'}\n")
+    if s["buckets"]:
+        label = {"day":"Tanggal","week":"Minggu","month":"Bulan"}[args.period]
+        print(f"{label:<12} Entri  Menit  Mood  Prod")
+        print("-"*36)
+        for b in s["buckets"]:
+            print(f"{b['bucket']:<12} {b['entries']:>5} {b['minutes']:>6} {str(b['avg_mood'] or '-'):>4} {str(b['avg_prod'] or '-'):>4}")
+    if s["top_languages"]:
+        print("\nTop Bahasa:")
+        for r in s["top_languages"]:
+            print(f"- {r['lang']}: {r['count']} entri, {r['minutes']} menit")
+    if s["top_projects"]:
+        print("\nTop Proyek:")
+        for r in s["top_projects"]:
+            print(f"- {r['proj']}: {r['count']} entri, {r['minutes']} menit")
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="coding-journal", description="CLI jurnal coding (dengan enkripsi opsional)")
+    p.add_argument("-d","--db", default="journal.db", help="Path SQLite DB (default: journal.db)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("init", help="Inisialisasi DB")
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("enable-encryption", help="Aktifkan enkripsi dan enkripsi entri existing")
+    sp.add_argument("--kdf-iters", type=int, default=200000, help="Jumlah iterasi PBKDF2 (default 200000)")
+    sp.add_argument("--passphrase", help="Passphrase (opsional, jika tidak akan diminta)")
+    sp.set_defaults(func=cmd_enable_enc)
+
+    sp = sub.add_parser("rekey", help="Ganti passphrase enkripsi")
+    sp.set_defaults(func=cmd_rekey)
+
+    sp = sub.add_parser("add", help="Tambah entri baru")
+    sp.add_argument("-t","--title")
+    sp.add_argument("-p","--project")
+    sp.add_argument("-l","--language")
+    sp.add_argument("--time")
+    sp.add_argument("--mood")
+    sp.add_argument("--productivity")
+    sp.add_argument("--tags")
+    sp.add_argument("--date")
+    sp.add_argument("--summary")
+    sp.add_argument("--notes")
+    sp.add_argument("--blockers")
+    sp.add_argument("--breakthroughs")
+    sp.add_argument("--editor", action="store_true")
+    sp.set_defaults(func=cmd_add)
+
+    sp = sub.add_parser("list", help="Daftar entri")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument("--project")
+    sp.add_argument("--tag")
+    sp.add_argument("--date-from")
+    sp.add_argument("--date-to")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("view", help="Lihat entri by ID")
+    sp.add_argument("id", type=int)
+    sp.set_defaults(func=cmd_view)
+
+    sp = sub.add_parser("search", help="Cari entri (catatan: tidak mencari isi terenkripsi)")
+    sp.add_argument("--text")
+    sp.add_argument("--project")
+    sp.add_argument("--tag")
+    sp.add_argument("--date-from")
+    sp.add_argument("--date-to")
+    sp.add_argument("--limit", type=int, default=100)
+    sp.set_defaults(func=cmd_search)
+
+    sp = sub.add_parser("export", help="Ekspor ke md/json (opsional: dekripsi jika passphrase diberikan)")
+    sp.add_argument("--format", choices=["md","json"], default="md")
+    sp.add_argument("-o","--out")
+    sp.add_argument("--project")
+    sp.add_argument("--tag")
+    sp.add_argument("--date-from")
+    sp.add_argument("--date-to")
+    sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("stats", help="Statistik")
+    sp.add_argument("--period", choices=["day","week","month"], default="week")
+    sp.add_argument("--limit", type=int, default=8)
+    sp.set_defaults(func=cmd_stats)
+    return p
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # normalisasi tanggal
+    for attr in ("date_from","date_to","date"):
+        if hasattr(args, attr) and getattr(args, attr):
+            setattr(args, attr, parse_date(getattr(args, attr)))
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
+'''
+
+# ---------------- flask_app.py ----------------
+flask_app = r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Flask web app untuk Coding Journal.
+Jalankan:
+    export FLASK_APP=flask_app.py
+    export FLASK_SECRET_KEY="$(python -c 'import os,base64;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+    # Jika DB terenkripsi, pasang passphrase via env:
+    export JOURNAL_PASSPHRASE="pass-anda"
+    flask run -h 0.0.0.0 -p 5000
+"""
+import os
+from flask import Flask, render_template, request, redirect, url_for, flash, send_file
+from journal_core import JournalDB
+
+DB_PATH = os.environ.get("JOURNAL_DB_PATH", "journal.db")
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
+
+db = JournalDB(DB_PATH)
+ACTIVE_PASSPHRASE = os.environ.get("JOURNAL_PASSPHRASE")  # opsional
+
+def encryption_required() -> bool:
+    with db._connect() as conn:
+        return db.encryption_manager(conn).is_enabled()
+
+@app.template_filter("shield")
+def shield(val):
+    return val if (val and val.strip()) else "—"
+
+@app.route("/")
+def index():
+    q = request.args.get("q")
+    project = request.args.get("project") or None
+    tag = request.args.get("tag") or None
+    if q:
+        rows = db.search_entries(text=q, project=project, tag=tag, limit=200)
+    else:
+        rows = db.list_entries(limit=50, project=project, tag=tag)
+    with db._connect() as conn:
+        enc_on = db.encryption_manager(conn).is_enabled()
+    return render_template("index.html", rows=rows, enc_on=enc_on, q=q or "", project=project, tag=tag)
+
+@app.route("/add", methods=["GET","POST"])
+def add():
+    with db._connect() as conn:
+        enc_on = db.encryption_manager(conn).is_enabled()
+    if request.method == "POST":
+        data = {
+            "date": request.form.get("date"),
+            "title": request.form.get("title"),
+            "project": request.form.get("project"),
+            "language": request.form.get("language"),
+            "time_spent": request.form.get("time_spent"),
+            "mood": request.form.get("mood"),
+            "productivity": request.form.get("productivity"),
+            "tags": request.form.get("tags"),
+            "summary": request.form.get("summary"),
+            "notes": request.form.get("notes"),
+            "blockers": request.form.get("blockers"),
+            "breakthroughs": request.form.get("breakthroughs"),
+        }
+        try:
+            db.add_entry(data, passphrase=(ACTIVE_PASSPHRASE if enc_on else None))
+            flash("Entri tersimpan", "success")
+            return redirect(url_for("index"))
+        except Exception as e:
+            flash(f"Gagal menyimpan: {e}", "danger")
+    return render_template("add.html")
+
+@app.route("/view/<int:eid>")
+def view(eid: int):
+    with db._connect() as conn:
+        enc_on = db.encryption_manager(conn).is_enabled()
+    try:
+        row = db.get_entry(eid, passphrase=(ACTIVE_PASSPHRASE if enc_on else None))
+    except Exception as e:
+        flash(str(e), "warning")
+        row = db.get_entry(eid, passphrase=None)
+    if not row:
+        flash("Entri tidak ditemukan", "warning")
+        return redirect(url_for("index"))
+    return render_template("view.html", r=row, enc_on=enc_on, has_key=bool(ACTIVE_PASSPHRASE))
+
+@app.route("/export")
+def export():
+    fmt = request.args.get("format","md")
+    project = request.args.get("project")
+    tag = request.args.get("tag")
+    date_from = request.args.get("date_from")
+    date_to = request.args.get("date_to")
+    with db._connect() as conn:
+        enc_on = db.encryption_manager(conn).is_enabled()
+    rows = db.iter_entries_full(project=project or None, tag=tag or None,
+                                date_from=date_from or None, date_to=date_to or None,
+                                passphrase=(ACTIVE_PASSPHRASE if enc_on else None))
+    content = db.export_markdown(rows) if fmt=="md" else db.export_json(rows)
+    filename = f"export.{fmt}"
+    # kirim sebagai file
+    import io
+    bio = io.BytesIO(content.encode("utf-8"))
+    bio.seek(0)
+    return send_file(bio, as_attachment=True, download_name=filename, mimetype="text/plain")
+
+@app.route("/stats")
+def stats():
+    s = db.stats(limit=8, period=request.args.get("period","week"))
+    return render_template("stats.html", s=s)
+
+@app.route("/unlock", methods=["POST"])
+def unlock():
+    global ACTIVE_PASSPHRASE
+    ACTIVE_PASSPHRASE = request.form.get("passphrase") or None
+    if ACTIVE_PASSPHRASE:
+        flash("Passphrase di-set untuk sesi server ini.", "success")
+    else:
+        flash("Passphrase dihapus.", "warning")
+    return redirect(url_for("index"))
+
+if __name__ == "__main__":
+    app.run(debug=True)
+'''
+
+# ---------------- tui_curses.py ----------------
+tui_py = r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+TUI (curses) sederhana untuk Coding Journal.
+Catatan Windows: install 'windows-curses' terlebih dahulu.
+"""
+import curses, curses.textpad, getpass
+from journal_core import JournalDB
+from datetime import date
+
+HELP = "↑/↓: Navigasi  Enter: Lihat  a:Tambah  /:Cari  p:Filter Proyek  t:Filter Tag  r:Reload  s:Stat  q:Keluar"
+
+class TUI:
+    def __init__(self, db_path="journal.db"):
+        self.db = JournalDB(db_path)
+        self.rows = []
+        self.sel = 0
+        self.query = None
+        self.project = None
+        self.tag = None
+        self.passphrase = None
+        # cek enkripsi
+        with self.db._connect() as conn:
+            self.enc_on = self.db.encryption_manager(conn).is_enabled()
+
+    def run(self):
+        curses.wrapper(self._main)
+
+    def _main(self, stdscr):
+        curses.curs_set(0)
+        stdscr.nodelay(False)
+        stdscr.keypad(True)
+        if self.enc_on:
+            self.passphrase = self._prompt(stdscr, "Passphrase (ENTER lewati untuk metadata saja): ", pw=True) or None
+        self._reload()
+        while True:
+            self._draw(stdscr)
+            ch = stdscr.getch()
+            if ch in (ord('q'), 27):
+                break
+            elif ch in (curses.KEY_DOWN, ord('j')):
+                self.sel = min(self.sel+1, max(0, len(self.rows)-1))
+            elif ch in (curses.KEY_UP, ord('k')):
+                self.sel = max(0, self.sel-1)
+            elif ch in (curses.KEY_ENTER, 10, 13):
+                if self.rows:
+                    self._view(stdscr, self.rows[self.sel]["id"])
+            elif ch == ord('a'):
+                self._add(stdscr)
+            elif ch == ord('/'):
+                self.query = self._prompt(stdscr, "Cari teks: ")
+                self._reload()
+            elif ch == ord('p'):
+                self.project = self._prompt(stdscr, "Filter proyek (kosong=hapus): ") or None
+                self._reload()
+            elif ch == ord('t'):
+                self.tag = self._prompt(stdscr, "Filter tag (kosong=hapus): ") or None
+                self._reload()
+            elif ch == ord('r'):
+                self._reload()
+            elif ch == ord('s'):
+                self._stats(stdscr)
+
+    def _reload(self):
+        if self.query:
+            self.rows = self.db.search_entries(text=self.query, project=self.project, tag=self.tag, limit=200)
+        else:
+            self.rows = self.db.list_entries(limit=200, project=self.project, tag=self.tag)
+        self.sel = 0
+
+    def _draw(self, stdscr):
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        title = "Coding Journal (TUI)" + (" [🔒]" if self.enc_on else "")
+        stdscr.addstr(0, 0, title[:w-1], curses.A_REVERSE)
+        # header
+        head = "ID  Tanggal    Proyek           Judul                                   Mnt  Tag"
+        stdscr.addstr(1, 0, head[:w-1], curses.A_BOLD)
+        # table
+        for i, r in enumerate(self.rows[:h-4]):
+            y = 2+i
+            line = f"{r['id']:>3} {r['date']:<10} {str(r['project'] or '-')[:15]:<15} {str(r['title'])[:40]:<40} {r['time_spent']:>3} {str(r['tags'] or '-')[:20]:<20}"
+            if i == self.sel:
+                stdscr.addstr(y, 0, line[:w-1], curses.A_REVERSE)
+            else:
+                stdscr.addstr(y, 0, line[:w-1])
+        # footer
+        stdscr.hline(h-2, 0, curses.ACS_HLINE, w)
+        stdscr.addstr(h-1, 0, HELP[:w-1], curses.A_DIM)
+        stdscr.refresh()
+
+    def _prompt(self, stdscr, message: str, pw: bool=False) -> str:
+        h, w = stdscr.getmaxyx()
+        win = curses.newwin(3, w-2, h-4, 1)
+        win.border()
+        win.addstr(0,2, " Input ")
+        win.addstr(1,2, message)
+        curses.curs_set(1)
+        tb = curses.textpad.Textbox(win.derwin(1, w-len(message)-6, 1, len(message)+2))
+        if pw:
+            # simple password input: not masked by curses.textpad -> emulate
+            curses.echo(False)
+            s = []
+            while True:
+                ch = win.getch(1, len(message)+2+len(s))
+                if ch in (10,13): break
+                if ch in (curses.KEY_BACKSPACE, 127):
+                    if s:
+                        s.pop()
+                        win.delch(1, len(message)+2+len(s))
+                        win.insch(1, len(message)+2+len(s), ord(' '))
+                        win.move(1, len(message)+2+len(s))
+                elif 32 <= ch <= 126:
+                    s.append(chr(ch))
+                    win.addch(1, len(message)+2+len(s)-1, ord('*'))
+            val = "".join(s)
+        else:
+            val = tb.edit().strip()
+        curses.curs_set(0)
+        return val
+
+    def _view(self, stdscr, entry_id: int):
+        row = self.db.get_entry(entry_id, passphrase=self.passphrase)
+        h, w = stdscr.getmaxyx()
+        win = curses.newwin(h-4, w-4, 2, 2)
+        win.border()
+        title = f"{row['title']} (ID {row['id']})"
+        win.addstr(0, 2, f" {title[:w-10]} ")
+        lines = []
+        lines.append(f"Tanggal : {row['date']}   Proyek: {row['project'] or '-'}   Bahasa: {row['language'] or '-'}   Menit: {row['time_spent'] or 0}")
+        lines.append(f"Tag     : {row['tags'] or '-'}   Mood/Prod: {row['mood'] or '-'} / {row['productivity'] or '-'}")
+        for k, ttl in (("summary","Ringkasan"),("notes","Catatan Teknis"),("blockers","Kendala"),("breakthroughs","Insight")):
+            if row[k]:
+                lines.append("")
+                lines.append(ttl + ":")
+                lines.extend(str(row[k]).splitlines())
+        # render scroll
+        top = 0
+        while True:
+            win.erase(); win.border(); win.addstr(0,2, f" {title[:w-10]} ")
+            for i in range(min(len(lines)-top, h-6)):
+                win.addstr(2+i, 2, lines[top+i][:w-6])
+            win.addstr(h-5, 2, "ESC/q untuk kembali", curses.A_DIM)
+            win.refresh()
+            ch = win.getch()
+            if ch in (27, ord('q')): break
+            elif ch in (curses.KEY_DOWN, ord('j')): top = min(top+1, max(0, len(lines)-(h-6)))
+            elif ch in (curses.KEY_UP, ord('k')): top = max(0, top-1)
+
+    def _add(self, stdscr):
+        title = self._prompt(stdscr, "Judul: ")
+        project = self._prompt(stdscr, "Proyek (ops.): ")
+        language = self._prompt(stdscr, "Bahasa (ops.): ")
+        time_spent = self._prompt(stdscr, "Menit (angka, ops.): ")
+        tags = self._prompt(stdscr, "Tag (koma, ops.): ")
+        summary = self._prompt(stdscr, "Ringkasan: ")
+        notes = self._prompt(stdscr, "Catatan: ")
+        data = {
+            "date": date.today().isoformat(),
+            "title": title or "Log",
+            "project": project or None,
+            "language": language or None,
+            "time_spent": int(time_spent or 0),
+            "tags": tags or None,
+            "summary": summary or None,
+            "notes": notes or None,
+            "blockers": None,
+            "breakthroughs": None,
+        }
+        try:
+            self.db.add_entry(data, passphrase=self.passphrase if self.enc_on else None)
+        except Exception as e:
+            # tampilkan error
+            self._prompt(stdscr, f"Error: {e}  (tekan ENTER)", pw=False)
+
+    def _stats(self, stdscr):
+        s = self.db.stats(limit=8, period="week")
+        lines = [
+            f"Total entri : {s['total_entries']}",
+            f"Total menit : {s['total_minutes']}",
+            f"Rata2 mood  : {s['avg_mood'] or '-'}",
+            f"Rata2 prod  : {s['avg_productivity'] or '-'}",
+            "",
+            "Per minggu:",
+        ]
+        for b in s["buckets"]:
+            lines.append(f"- {b['bucket']}: {b['entries']} entri, {b['minutes']} menit")
+        lines.append("")
+        lines.append("Top bahasa:")
+        for r in s["top_languages"]:
+            lines.append(f"- {r['lang']}: {r['count']} entri, {r['minutes']} menit")
+        lines.append("Top proyek:")
+        for r in s["top_projects"]:
+            lines.append(f"- {r['proj']}: {r['count']} entri, {r['minutes']} menit")
+        # tampilkan
+        h, w = stdscr.getmaxyx()
+        win = curses.newwin(min(len(lines)+4, h-4), min(max(len(max(lines, key=len))+6, 40), w-4), 2, 2)
+        win.border()
+        win.addstr(0, 2, " Statistik ")
+        for i, line in enumerate(lines[:h-6]):
+            win.addstr(2+i, 2, line[:w-8])
+        win.addstr(min(len(lines)+3, h-5), 2, "ESC/q untuk kembali", curses.A_DIM)
+        while True:
+            ch = win.getch()
+            if ch in (27, ord('q')): break
+
+def main():
+    TUI().run()
+
+if __name__ == "__main__":
+    main()
+'''
+
+# ---------------- Templates ----------------
+layout_html = r'''<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coding Journal</title>
+  <style>
+    body{font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin:0; padding:0; background:#f7f7fb;}
+    header{background:#1f2937; color:#fff; padding:12px 16px; display:flex; align-items:center; justify-content:space-between;}
+    header a{color:#fff; text-decoration:none; margin-right:12px;}
+    .wrap{max-width: 980px; margin: 20px auto; padding: 0 16px;}
+    .card{background:#fff; border:1px solid #e5e7eb; border-radius:8px; padding:16px; margin-bottom:12px; box-shadow:0 1px 1px rgba(0,0,0,0.03);}
+    .btn{display:inline-block; padding:8px 12px; border-radius:6px; text-decoration:none; border:1px solid #e5e7eb; background:#fff; color:#111827;}
+    .btn.primary{background:#3b82f6; color:#fff; border-color:#3b82f6;}
+    .muted{color:#6b7280;}
+    form .row{display:flex; gap:12px; flex-wrap:wrap;}
+    form .row>*{flex:1;}
+    input[type=text], input[type=number], textarea{width:100%; padding:8px; border:1px solid #e5e7eb; border-radius:6px;}
+    textarea{min-height:120px;}
+    .badge{display:inline-block; background:#eef2ff; color:#3730a3; border-radius:999px; padding:2px 8px; font-size:12px; margin-right:4px}
+    .alert{padding:10px 12px; border-radius:6px; margin-bottom:10px;}
+    .alert.success{background:#ecfdf5; color:#065f46;}
+    .alert.danger{background:#fef2f2; color:#991b1b;}
+    .alert.warning{background:#fffbeb; color:#92400e;}
+    table{width:100%; border-collapse:collapse;}
+    th, td{padding:8px; border-bottom:1px solid #eee; text-align:left;}
+    th{font-weight:600; font-size:14px; color:#374151;}
+    .right{float:right;}
+    .lock{color:#be185d;}
+    footer{color:#6b7280; font-size:12px; padding:12px 16px;}
+  </style>
+</head>
+<body>
+<header>
+  <div><a href="{{ url_for('index') }}"><strong>Coding Journal</strong></a></div>
+  <nav>
+    <a href="{{ url_for('index') }}">Beranda</a>
+    <a href="{{ url_for('add') }}">Tambah</a>
+    <a href="{{ url_for('stats') }}">Statistik</a>
+  </nav>
+</header>
+<div class="wrap">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      {% for cat, msg in messages %}
+        <div class="alert {{cat}}">{{ msg }}</div>
+      {% endfor %}
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+  <footer>Made with Flask • {{ 'Enkripsi aktif' if enc_on else 'Tanpa enkripsi' }} {% if enc_on and not has_key %}<span class="lock">• Tidak ada passphrase aktif (hanya metadata)</span>{% endif %}</footer>
+</div>
+</body>
+</html>'''
+
+index_html = r'''{% extends "layout.html" %}
+{% block content %}
+<div class="card">
+  <form method="get">
+    <div class="row">
+      <input type="text" name="q" placeholder="Cari judul/catatan (plaintext)" value="{{ q }}">
+      <input type="text" name="project" placeholder="Filter proyek" value="{{ project or '' }}">
+      <input type="text" name="tag" placeholder="Filter tag" value="{{ tag or '' }}">
+    </div>
+    <div style="margin-top:8px">
+      <button class="btn primary" type="submit">Cari/Filter</button>
+      <a class="btn" href="{{ url_for('index') }}">Reset</a>
+      <a class="btn right" href="{{ url_for('export', format='md') }}">Ekspor Markdown</a>
+      <a class="btn right" style="margin-right:6px" href="{{ url_for('export', format='json') }}">Ekspor JSON</a>
+    </div>
+  </form>
+</div>
+<div class="card">
+  <table>
+    <thead>
+      <tr><th>ID</th><th>Tanggal</th><th>Proyek</th><th>Judul</th><th>Menit</th><th>Tag</th><th>Enc</th></tr>
+    </thead>
+    <tbody>
+      {% for r in rows %}
+        <tr>
+          <td><a href="{{ url_for('view', eid=r['id']) }}">{{ r['id'] }}</a></td>
+          <td>{{ r['date'] }}</td>
+          <td>{{ r['project']|shield }}</td>
+          <td>{{ r['title'] }}</td>
+          <td>{{ r['time_spent'] }}</td>
+          <td>{% if r['tags'] %}{% for t in r['tags'].split(',') %}<span class="badge">{{ t }}</span>{% endfor %}{% else %}-{% endif %}</td>
+          <td>{% if r['is_encrypted'] %}🔒{% endif %}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if enc_on %}
+<div class="card">
+  <form method="post" action="{{ url_for('unlock') }}">
+    <div class="row"><input name="passphrase" type="text" placeholder="Set passphrase untuk sesi ini (opsional jika sudah via env)"></div>
+    <div style="margin-top:8px"><button class="btn" type="submit">Set Passphrase</button></div>
+  </form>
+</div>
+{% endif %}
+{% endblock %}'''
+
+add_html = r'''{% extends "layout.html" %}
+{% block content %}
+<div class="card">
+  <form method="post">
+    <div class="row">
+      <input type="text" name="date" placeholder="YYYY-MM-DD (kosong=hari ini)">
+      <input type="text" name="title" placeholder="Judul">
+    </div>
+    <div class="row">
+      <input type="text" name="project" placeholder="Proyek">
+      <input type="text" name="language" placeholder="Bahasa">
+      <input type="number" name="time_spent" placeholder="Menit">
+    </div>
+    <div class="row">
+      <input type="number" name="mood" placeholder="Mood (1-5)">
+      <input type="number" name="productivity" placeholder="Produktivitas (1-5)">
+      <input type="text" name="tags" placeholder="Tag (koma)">
+    </div>
+    <div class="row">
+      <textarea name="summary" placeholder="Ringkasan (2–5 kalimat)"></textarea>
+    </div>
+    <div class="row">
+      <textarea name="notes" placeholder="Catatan teknis…"></textarea>
+    </div>
+    <div class="row">
+      <textarea name="blockers" placeholder="Kendala…"></textarea>
+    </div>
+    <div class="row">
+      <textarea name="breakthroughs" placeholder="Insight…"></textarea>
+    </div>
+    <div style="margin-top:10px">
+      <button class="btn primary" type="submit">Simpan</button>
+      <a class="btn" href="{{ url_for('index') }}">Batal</a>
+    </div>
+  </form>
+</div>
+{% endblock %}'''
+
+view_html = r'''{% extends "layout.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin:0">{{ r['title'] }} <small class="muted">#{{ r['id'] }}</small></h2>
+  <p class="muted">Tanggal: {{ r['date'] }} • Proyek: {{ r['project']|shield }} • Bahasa: {{ r['language']|shield }} • Menit: {{ r['time_spent'] }}</p>
+  <p class="muted">Mood: {{ r['mood']|shield }} • Produktivitas: {{ r['productivity']|shield }} • Tag: {{ r['tags']|shield }}</p>
+  {% if r['is_encrypted'] %}<p class="muted">Status: 🔒 Terenkripsi</p>{% endif %}
+  {% if enc_on and not has_key and r['is_encrypted'] %}
+    <p class="alert warning">Passphrase belum di-set. Menampilkan metadata saja.</p>
+  {% endif %}
+</div>
+<div class="card">
+  {% if r['summary'] %}<h3>Ringkasan</h3><p>{{ r['summary']|replace('\n','<br>')|safe }}</p>{% endif %}
+  {% if r['notes'] %}<h3>Catatan Teknis</h3><pre>{{ r['notes'] }}</pre>{% endif %}
+  {% if r['blockers'] %}<h3>Kendala</h3><pre>{{ r['blockers'] }}</pre>{% endif %}
+  {% if r['breakthroughs'] %}<h3>Insight</h3><pre>{{ r['breakthroughs'] }}</pre>{% endif %}
+  {% if (not r['summary']) and (not r['notes']) and r['is_encrypted'] %}
+    <p>Isi terenkripsi. Set passphrase di halaman utama untuk membukanya.</p>
+  {% endif %}
+</div>
+{% endblock %}'''
+
+stats_html = r'''{% extends "layout.html" %}
+{% block content %}
+<div class="card">
+  <h3>Ringkasan</h3>
+  <p>Total entri: <strong>{{ s['total_entries'] }}</strong> • Total menit: <strong>{{ s['total_minutes'] }}</strong> • Rata-rata mood: <strong>{{ s['avg_mood'] or '-' }}</strong> • Rata-rata produktivitas: <strong>{{ s['avg_productivity'] or '-' }}</strong></p>
+</div>
+<div class="card">
+  <h3>Periode (minggu)</h3>
+  <table>
+    <thead><tr><th>Minggu</th><th>Entri</th><th>Menit</th><th>Mood</th><th>Prod</th></tr></thead>
+    <tbody>
+      {% for b in s['buckets'] %}
+        <tr><td>{{ b['bucket'] }}</td><td>{{ b['entries'] }}</td><td>{{ b['minutes'] }}</td><td>{{ b['avg_mood'] or '-' }}</td><td>{{ b['avg_prod'] or '-' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="card">
+  <div class="row">
+    <div>
+      <h3>Top Bahasa</h3>
+      <ul>
+        {% for r in s['top_languages'] %}
+          <li>{{ r['lang'] }} — {{ r['count'] }} entri, {{ r['minutes'] }} menit</li>
+        {% endfor %}
+      </ul>
+    </div>
+    <div>
+      <h3>Top Proyek</h3>
+      <ul>
+        {% for r in s['top_projects'] %}
+          <li>{{ r['proj'] }} — {{ r['count'] }} entri, {{ r['minutes'] }} menit</li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+</div>
+{% endblock %}'''
+
+# ---------------- README ----------------
+readme = r'''# Coding Journal Suite
+**CLI + Web (Flask) + TUI (curses) dengan enkripsi entri opsional.**
+
+## 1) Instalasi
+```bash
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
